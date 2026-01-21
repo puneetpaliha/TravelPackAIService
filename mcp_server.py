@@ -1,14 +1,19 @@
 """
-TravelPack MCP Server
+TravelPack MCP Server with LangChain
 Implements Model Context Protocol server for TravelPack AI service
-Wraps backend API with standardized MCP interface
+Wraps backend API with standardized MCP interface + conversation memory
 """
 
 import json
 import logging
 import httpx
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 from enum import Enum
+from datetime import datetime
+
+# Import LangChain components
+from langchain.memory import ConversationBufferMemory
+from langchain.schema.messages import HumanMessage, AIMessage
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -21,6 +26,48 @@ logger = logging.getLogger(__name__)
 BACKEND_BASE_URL = "http://localhost:5000"
 DEFAULT_USER_ID = "test-user"
 BACKEND_TIMEOUT = 30.0  # seconds
+
+# ============================================================================
+# LANGCHAIN CONVERSATION MANAGER
+# ============================================================================
+
+class MCPConversationManager:
+    """Manages conversations per user using LangChain at MCP level"""
+    
+    def __init__(self):
+        self.memories: Dict[str, ConversationBufferMemory] = {}
+    
+    def get_memory(self, user_id: str) -> ConversationBufferMemory:
+        """Get or create memory for a user"""
+        if user_id not in self.memories:
+            self.memories[user_id] = ConversationBufferMemory(
+                return_messages=True,
+                memory_key="tool_history"
+            )
+        return self.memories[user_id]
+    
+    def save_tool_call(self, user_id: str, tool_name: str, arguments: Dict, result: Dict):
+        """Save tool call to memory"""
+        memory = self.get_memory(user_id)
+        tool_summary = f"Tool: {tool_name}, Args: {json.dumps(arguments)}"
+        result_summary = f"Result: {json.dumps(result)}"
+        memory.save_context(
+            {"input": tool_summary},
+            {"output": result_summary}
+        )
+    
+    def get_history(self, user_id: str) -> List[Dict]:
+        """Get tool call history for a user"""
+        memory = self.get_memory(user_id)
+        return memory.load_memory_variables({})
+    
+    def clear_history(self, user_id: str):
+        """Clear history for a user"""
+        if user_id in self.memories:
+            del self.memories[user_id]
+            logger.info(f"✅ Cleared MCP history for user {user_id}")
+
+mcp_conversation_manager = MCPConversationManager()
 
 # ============================================================================
 # ASYNC HTTP CLIENT
@@ -50,12 +97,15 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """Create a new trip"""
+        response = None
         try:
             logger.info(f"📍 MCP: Creating trip from {startLocation} to {endLocation}")
+            logger.info(f"📍 userId parameter: '{userId}'")
             
             payload = {
-                "fromCity": startLocation,
-                "toCity": endLocation,
+                "travelerId": userId,
+                "startAddress": startLocation,  # Map startLocation → startAddress
+                "endAddress": endLocation,      # Map endLocation → endAddress
                 "departureDate": departureDate,
                 "arrivalDate": arrivalDate,
                 "capacity": float(capacity),
@@ -64,29 +114,47 @@ class MCPToolHandler:
                 "description": description
             }
             
+            logger.info(f"📤 Sending payload: {json.dumps(payload, indent=2)}")
+            
             response = await async_client.post(
                 f"{BACKEND_BASE_URL}/api/trips",
                 json=payload,
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
-            logger.info(f"✅ Trip created: {data.get('data', {}).get('id')}")
-            return {
+            trip_id = data.get('data', {}).get('id')
+            logger.info(f"✅ Trip created: {trip_id}")
+            
+            result = {
                 "success": True,
-                "tripId": data.get("data", {}).get("id"),
+                "tripId": trip_id,
                 "message": "Trip created successfully",
                 "data": data.get("data")
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "post_trip", payload, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error creating trip: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to create trip"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "post_trip", locals().get('payload'), result)
+            
+            return result
     
     
     @staticmethod
@@ -105,10 +173,12 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """Create a new package"""
+        response = None
         try:
             logger.info(f"📦 MCP: Creating package - {description} ({weight}kg)")
             
             payload = {
+                "userId": userId,
                 "description": description,
                 "category": category.upper(),
                 "weight": float(weight),
@@ -121,11 +191,16 @@ class MCPToolHandler:
                 "preferredDeliveryDate": preferredDeliveryDate
             }
             
+            logger.info(f"📤 Sending package payload: {json.dumps(payload, indent=2)}")
+            
             response = await async_client.post(
                 f"{BACKEND_BASE_URL}/api/packages",
                 json=payload,
                 headers={"Authorization": f"Bearer {userId}"}
             )
+            
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
             
             response.raise_for_status()
             data = response.json()
@@ -134,7 +209,8 @@ class MCPToolHandler:
             tracking_id = data.get("data", {}).get("trackingId")
             
             logger.info(f"✅ Package created: {package_id} (Tracking: {tracking_id})")
-            return {
+            
+            result = {
                 "success": True,
                 "packageId": package_id,
                 "trackingId": tracking_id,
@@ -142,17 +218,30 @@ class MCPToolHandler:
                 "data": data.get("data")
             }
             
+            # Save to conversation memory
+            mcp_conversation_manager.save_tool_call(userId, "post_package", payload, result)
+            
+            return result
+            
         except Exception as e:
             logger.error(f"❌ Error creating package: {str(e)}")
-            return {
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to create package"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "post_package", locals().get('payload'), result)
+            
+            return result
     
     
     @staticmethod
     async def find_matching_trips(
+        userId: str,
         pickupLat: float,
         pickupLng: float,
         deliveryLat: float,
@@ -162,6 +251,7 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """Find matching trips for a package"""
+        response = None
         try:
             logger.info(f"🔍 MCP: Finding matching trips for {weight}kg package")
             
@@ -174,10 +264,15 @@ class MCPToolHandler:
                 "preferredDate": preferredDate
             }
             
+            logger.info(f"📤 Sending request: {json.dumps(payload, indent=2)}")
+            
             response = await async_client.post(
                 f"{BACKEND_BASE_URL}/api/packages/find-trips",
                 json=payload
             )
+            
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
             
             response.raise_for_status()
             data = response.json()
@@ -185,29 +280,42 @@ class MCPToolHandler:
             trip_count = len(data.get("data", []))
             logger.info(f"✅ Found {trip_count} matching trips")
             
-            return {
+            result = {
                 "success": True,
                 "matchCount": trip_count,
                 "trips": data.get("data", []),
                 "message": f"Found {trip_count} matching trips"
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "find_matching_trips", payload, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error finding matching trips: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to find matching trips"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "find_matching_trips", locals().get('payload'), result)
+            
+            return result
     
     
     @staticmethod
     async def book_package_to_trip(
+        userId: str,
         packageId: str,
         tripId: str,
         **kwargs
     ) -> Dict[str, Any]:
         """Book a package to a trip"""
+        response = None
         try:
             logger.info(f"📋 MCP: Booking package {packageId} to trip {tripId}")
             
@@ -216,33 +324,51 @@ class MCPToolHandler:
                 "tripId": tripId
             }
             
+            logger.info(f"📤 Sending request: {json.dumps(payload, indent=2)}")
+            
             response = await async_client.post(
                 f"{BACKEND_BASE_URL}/api/packages/book",
                 json=payload
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             logger.info(f"✅ Package booked successfully")
-            return {
+            
+            result = {
                 "success": True,
                 "bookingId": data.get("data", {}).get("bookingId"),
                 "message": "Package booked to trip successfully",
                 "data": data.get("data")
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "book_package_to_trip", payload, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error booking package: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to book package"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "book_package_to_trip", locals().get('payload'), result)
+            
+            return result
     
     
     @staticmethod
     async def update_package_status(
+        userId: str,
         packageId: str,
         status: str,
         notes: Optional[str] = None,
@@ -251,6 +377,7 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """Update package status"""
+        response = None
         try:
             logger.info(f"🚚 MCP: Updating package {packageId} status to {status}")
             
@@ -261,37 +388,56 @@ class MCPToolHandler:
                 "longitude": longitude
             }
             
+            logger.info(f"📤 Sending request: {json.dumps(payload, indent=2)}")
+            
             response = await async_client.put(
                 f"{BACKEND_BASE_URL}/api/packages/{packageId}",
                 json=payload
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             logger.info(f"✅ Package status updated")
-            return {
+            
+            result = {
                 "success": True,
                 "message": "Package status updated successfully",
                 "data": data.get("data")
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "update_package_status", payload, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error updating package status: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to update package status"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "update_package_status", locals().get('payload'), result)
+            
+            return result
     
     
     @staticmethod
     async def get_package_tracking(
+        userId: str,
         packageId: Optional[str] = None,
         trackingId: Optional[str] = None,
         **kwargs
     ) -> Dict[str, Any]:
         """Get package tracking information"""
+        response = None
         try:
             identifier = packageId or trackingId
             logger.info(f"📍 MCP: Getting tracking for {identifier}")
@@ -300,28 +446,44 @@ class MCPToolHandler:
                 f"{BACKEND_BASE_URL}/api/packages/{identifier}/tracking"
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             logger.info(f"✅ Tracking data retrieved")
-            return {
+            
+            result = {
                 "success": True,
                 "tracking": data.get("data", []),
                 "message": "Tracking information retrieved"
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "get_package_tracking", {"identifier": identifier}, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error getting tracking: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to get tracking information"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "get_package_tracking", {}, result)
+            
+            return result
     
     
     @staticmethod
-    async def get_trip_details(tripId: str, **kwargs) -> Dict[str, Any]:
+    async def get_trip_details(userId: str, tripId: str, **kwargs) -> Dict[str, Any]:
         """Get trip details"""
+        response = None
         try:
             logger.info(f"📍 MCP: Getting trip details for {tripId}")
             
@@ -329,23 +491,38 @@ class MCPToolHandler:
                 f"{BACKEND_BASE_URL}/api/trips/{tripId}"
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             logger.info(f"✅ Trip details retrieved")
-            return {
+            
+            result = {
                 "success": True,
                 "trip": data.get("data"),
                 "message": "Trip details retrieved"
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "get_trip_details", {"tripId": tripId}, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error getting trip details: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to get trip details"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "get_trip_details", {}, result)
+            
+            return result
     
     
     @staticmethod
@@ -355,6 +532,7 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """List user's trips"""
+        response = None
         try:
             logger.info(f"📋 MCP: Listing trips for user {userId}")
             
@@ -365,26 +543,40 @@ class MCPToolHandler:
                 params=params
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             trip_count = len(data.get("data", []))
             logger.info(f"✅ Retrieved {trip_count} trips")
             
-            return {
+            result = {
                 "success": True,
                 "trips": data.get("data", []),
                 "count": trip_count,
                 "message": f"Retrieved {trip_count} trips"
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "list_user_trips", {"status": status}, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error listing trips: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to list trips"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "list_user_trips", {}, result)
+            
+            return result
     
     
     @staticmethod
@@ -394,6 +586,7 @@ class MCPToolHandler:
         **kwargs
     ) -> Dict[str, Any]:
         """List user's packages"""
+        response = None
         try:
             logger.info(f"📦 MCP: Listing packages for user {userId}")
             
@@ -404,26 +597,40 @@ class MCPToolHandler:
                 params=params
             )
             
+            logger.info(f"📥 Backend status: {response.status_code}")
+            logger.info(f"📥 Backend response: {response.text}")
+            
             response.raise_for_status()
             data = response.json()
             
             package_count = len(data.get("data", []))
             logger.info(f"✅ Retrieved {package_count} packages")
             
-            return {
+            result = {
                 "success": True,
                 "packages": data.get("data", []),
                 "count": package_count,
                 "message": f"Retrieved {package_count} packages"
             }
             
+            mcp_conversation_manager.save_tool_call(userId, "list_user_packages", {"status": status}, result)
+            
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Error listing packages: {str(e)}")
-            return {
+            logger.error(f"❌ Error: {str(e)}")
+            if response:
+                logger.error(f"❌ Backend error: {response.text}")
+            
+            result = {
                 "success": False,
                 "error": str(e),
                 "message": "Failed to list packages"
             }
+            
+            mcp_conversation_manager.save_tool_call(userId, "list_user_packages", {}, result)
+            
+            return result
 
 
 # ============================================================================
@@ -432,7 +639,7 @@ class MCPToolHandler:
 
 async def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Route tool calls to appropriate handler
+    Route tool calls to appropriate handler with conversation memory
     """
     logger.info(f"🔧 MCP: Handling tool call: {tool_name}")
     logger.debug(f"Arguments: {arguments}")
@@ -483,12 +690,13 @@ async def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[st
 async def startup():
     """Initialize MCP server"""
     global async_client
-    logger.info("🚀 Starting MCP Server")
+    logger.info("🚀 Starting MCP Server with LangChain")
     try:
         async_client = httpx.AsyncClient(timeout=BACKEND_TIMEOUT)
         logger.info("✅ AsyncClient initialized successfully")
+        logger.info("✅ LangChain conversation manager initialized")
     except Exception as e:
-        logger.error(f"❌ Failed to initialize AsyncClient: {e}")
+        logger.error(f"❌ Failed to initialize: {e}")
         raise
 
 

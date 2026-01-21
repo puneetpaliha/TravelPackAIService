@@ -1,6 +1,6 @@
 """
-TravelPack AI Service with MCP Integration
-Connects to MCP server for tool calling
+TravelPack AI Service with MCP Integration & LangChain
+Connects to MCP server for tool calling with automatic conversation management
 """
 from dotenv import load_dotenv
 load_dotenv()
@@ -14,6 +14,13 @@ from pydantic import BaseModel
 from contextlib import asynccontextmanager
 import httpx
 from openai import OpenAI
+
+# Import LangChain components
+from langchain.memory import ConversationBufferMemory
+from langchain_openai import ChatOpenAI
+from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain.schema.runnable.history import RunnableWithMessageHistory
+from langchain.schema.messages import HumanMessage, AIMessage
 
 # Import MCP components
 from mcp_server import handle_tool_call, startup as mcp_startup, shutdown as mcp_shutdown
@@ -30,7 +37,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup logic
-    logger.info("🚀 TravelPack AI Service with MCP starting...")
+    logger.info("🚀 TravelPack AI Service with MCP & LangChain starting...")
     logger.info("🌐 Open in browser: http://localhost:8000/docs")
     logger.info(f"✅ {len(TOOLS_SCHEMA)} MCP tools available")
     logger.info(f"✅ {len(RESOURCES)} MCP resources available")
@@ -53,7 +60,7 @@ async def lifespan(app: FastAPI):
     logger.info("🛑 TravelPack AI Service shutting down...")
 
 app = FastAPI(
-    title="TravelPack AI Service with MCP",
+    title="TravelPack AI Service with MCP & LangChain",
     lifespan=lifespan
 )
 
@@ -69,9 +76,8 @@ client = OpenAI(api_key=api_key)
 # ============================================================================
 
 class ConverseRequest(BaseModel):
-    """Chat conversation request"""
+    """Chat conversation request - no need to provide conversation_id"""
     user_message: str
-    conversation_id: Optional[str] = None
     user_id: Optional[str] = "default-user"
 
 
@@ -80,7 +86,7 @@ class ConverseResponse(BaseModel):
     assistant_message: str
     action: Optional[str] = None
     should_post: bool = False
-    conversation_id: str
+    user_id: str
     tool_calls: List[Dict[str, Any]] = []
 
 
@@ -88,6 +94,7 @@ class HealthResponse(BaseModel):
     """Health check response"""
     status: str
     mcp_enabled: bool
+    langchain_enabled: bool
     tools_available: int
     timestamp: str
 
@@ -149,10 +156,40 @@ Example: "I'm posting your trip from Delhi to Mumbai on January 5th with 50kg ca
 """
 
 # ============================================================================
-# CONVERSATION STORE (In-memory, use Redis for production)
+# LANGCHAIN CONVERSATION MANAGER
 # ============================================================================
 
-conversations: Dict[str, List[Dict]] = {}
+class ConversationManager:
+    """Manages conversations per user using LangChain"""
+    
+    def __init__(self):
+        self.memories: Dict[str, ConversationBufferMemory] = {}
+        self.llm = ChatOpenAI(
+            model="gpt-4o-mini",
+            api_key=api_key,
+            temperature=0.7
+        )
+    
+    def get_memory(self, user_id: str) -> ConversationBufferMemory:
+        """Get or create memory for a user"""
+        if user_id not in self.memories:
+            self.memories[user_id] = ConversationBufferMemory(
+                return_messages=True,
+                memory_key="chat_history"
+            )
+        return self.memories[user_id]
+    
+    def save_context(self, user_id: str, inputs: Dict, outputs: Dict):
+        """Save interaction to memory"""
+        memory = self.get_memory(user_id)
+        memory.save_context(inputs, outputs)
+    
+    def get_history(self, user_id: str) -> List[Dict]:
+        """Get chat history for a user"""
+        memory = self.get_memory(user_id)
+        return memory.load_memory_variables({})
+
+conversation_manager = ConversationManager()
 
 
 # ============================================================================
@@ -161,10 +198,11 @@ conversations: Dict[str, List[Dict]] = {}
 
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
-    """Check API health and MCP status"""
+    """Check API health, MCP status, and LangChain integration"""
     return HealthResponse(
         status="operational",
         mcp_enabled=True,
+        langchain_enabled=True,
         tools_available=len(TOOLS_SCHEMA),
         timestamp=datetime.now().isoformat()
     )
@@ -195,34 +233,41 @@ async def get_available_resources():
 
 
 # ============================================================================
-# MAIN CONVERSE ENDPOINT (Enhanced with MCP)
+# MAIN CONVERSE ENDPOINT (Enhanced with LangChain + MCP)
 # ============================================================================
 
 @app.post("/converse", response_model=ConverseResponse, tags=["Chat"])
 async def converse(request: ConverseRequest):
     """
-    Main conversation endpoint with MCP tool integration
+    Main conversation endpoint with LangChain memory & MCP tool integration
+    No need to provide conversation_id - it's managed by user_id automatically
     """
     try:
-        logger.info(f"💬 Conversation started: {request.user_message[:50]}...")
+        user_id = request.user_id or "default-user"
+        logger.info(f"💬 Conversation started for user {user_id}: {request.user_message[:50]}...")
         
-        # Initialize conversation
-        conversation_id = request.conversation_id or f"conv_{datetime.now().timestamp()}"
+        # Get or create memory for this user
+        memory = conversation_manager.get_memory(user_id)
         
-        if conversation_id not in conversations:
-            conversations[conversation_id] = []
+        # Get chat history
+        history_vars = memory.load_memory_variables({})
+        chat_history = history_vars.get("chat_history", [])
         
-        # Add user message to history
-        conversations[conversation_id].append({
-            "role": "user",
-            "content": request.user_message
-        })
-        
-        # Prepare messages for OpenAI
+        # Build messages for OpenAI
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            *conversations[conversation_id]
         ]
+        
+        # Add chat history
+        for msg in chat_history:
+            if hasattr(msg, 'type'):
+                if msg.type == "human":
+                    messages.append({"role": "user", "content": msg.content})
+                elif msg.type == "ai":
+                    messages.append({"role": "assistant", "content": msg.content})
+        
+        # Add current user message
+        messages.append({"role": "user", "content": request.user_message})
         
         # Initial AI response with tools
         logger.info("🤖 Requesting AI response with MCP tools...")
@@ -258,9 +303,11 @@ async def converse(request: ConverseRequest):
                 
                 logger.info(f"📞 Calling tool: {tool_name}")
                 
-                # Add user_id to arguments if not present
-                if "userId" not in tool_arguments and request.user_id:
-                    tool_arguments["userId"] = request.user_id
+                # Add travelerId and userId to arguments if not present
+                if "travelerId" not in tool_arguments:
+                    tool_arguments["travelerId"] = user_id
+                if "userId" not in tool_arguments:
+                    tool_arguments["userId"] = user_id
                 
                 # Execute tool via MCP server
                 tool_result = await handle_tool_call(tool_name, tool_arguments)
@@ -318,11 +365,12 @@ async def converse(request: ConverseRequest):
                     action = tool_call["tool"]
                     break
         
-        # Add assistant message to history
-        conversations[conversation_id].append({
-            "role": "assistant",
-            "content": assistant_message
-        })
+        # Save interaction to LangChain memory
+        conversation_manager.save_context(
+            user_id,
+            {"input": request.user_message},
+            {"output": assistant_message}
+        )
         
         logger.info(f"✅ Response generated. Tools called: {len(tool_calls_made)}")
         
@@ -330,12 +378,58 @@ async def converse(request: ConverseRequest):
             assistant_message=assistant_message,
             action=action,
             should_post=should_post,
-            conversation_id=conversation_id,
+            user_id=user_id,
             tool_calls=tool_calls_made
         )
         
     except Exception as e:
         logger.error(f"❌ Converse error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# CONVERSATION HISTORY ENDPOINT
+# ============================================================================
+
+@app.get("/conversation-history/{user_id}", tags=["Chat"])
+async def get_conversation_history(user_id: str):
+    """Get conversation history for a user"""
+    try:
+        history = conversation_manager.get_history(user_id)
+        return {
+            "user_id": user_id,
+            "history": history,
+            "timestamp": datetime.now().isoformat()
+        }
+    except Exception as e:
+        logger.error(f"❌ History retrieval error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# CLEAR CONVERSATION ENDPOINT
+# ============================================================================
+
+@app.post("/clear-conversation/{user_id}", tags=["Chat"])
+async def clear_conversation(user_id: str):
+    """Clear conversation history for a user"""
+    try:
+        if user_id in conversation_manager.memories:
+            del conversation_manager.memories[user_id]
+            logger.info(f"✅ Cleared conversation for user {user_id}")
+            return {
+                "success": True,
+                "message": f"Conversation cleared for user {user_id}",
+                "timestamp": datetime.now().isoformat()
+            }
+        else:
+            return {
+                "success": False,
+                "message": f"No conversation found for user {user_id}",
+                "timestamp": datetime.now().isoformat()
+            }
+    except Exception as e:
+        logger.error(f"❌ Clear conversation error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -396,13 +490,16 @@ async def root():
     """API information"""
     return {
         "name": "TravelPack AI Service",
-        "version": "2.0",
+        "version": "3.0",
         "mcp_enabled": True,
+        "langchain_enabled": True,
         "endpoints": {
             "health": "/health",
             "tools": "/tools",
             "resources": "/resources",
             "chat": "/converse",
+            "conversation_history": "/conversation-history/{user_id}",
+            "clear_conversation": "/clear-conversation/{user_id}",
             "post_trip": "/post-trip",
             "post_package": "/post-package"
         },
