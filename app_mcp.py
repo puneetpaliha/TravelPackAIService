@@ -18,9 +18,8 @@ from openai import OpenAI
 # Import LangChain components
 from langchain.memory import ConversationBufferMemory
 from langchain_openai import ChatOpenAI
-from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain.schema.runnable.history import RunnableWithMessageHistory
-from langchain.schema.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage, AIMessage
+
 
 # Import MCP components
 from mcp_server import handle_tool_call, startup as mcp_startup, shutdown as mcp_shutdown
@@ -304,10 +303,16 @@ async def converse(request: ConverseRequest):
                 logger.info(f"📞 Calling tool: {tool_name}")
                 
                 # Add travelerId and userId to arguments if not present
-                if "travelerId" not in tool_arguments:
-                    tool_arguments["travelerId"] = user_id
-                if "userId" not in tool_arguments:
-                    tool_arguments["userId"] = user_id
+                if tool_name != "post_trip":
+                    tool_arguments.setdefault("travelerId", user_id)
+                    tool_arguments.setdefault("userId", user_id)
+                
+                # Map startLocation/endLocation to startCity/endCity for post_trip
+                if tool_name == "post_trip":
+                    if "startLocation" in tool_arguments and "startCity" not in tool_arguments:
+                        tool_arguments["startCity"] = tool_arguments.pop("startLocation")
+                    if "endLocation" in tool_arguments and "endCity" not in tool_arguments:
+                        tool_arguments["endCity"] = tool_arguments.pop("endLocation")
                 
                 # Execute tool via MCP server
                 tool_result = await handle_tool_call(tool_name, tool_arguments)
@@ -444,6 +449,10 @@ async def post_trip(request: Dict[str, Any]):
     """
     try:
         logger.info("🚗 Posting trip via MCP...")
+        
+        # Add startCity to request payload
+        if "startCity" not in request:
+            request["startCity"] = request.get("startLocation")
         
         result = await handle_tool_call("post_trip", request)
         

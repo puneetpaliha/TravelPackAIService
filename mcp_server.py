@@ -103,7 +103,6 @@ class MCPToolHandler:
             logger.info(f"📍 userId parameter: '{userId}'")
             
             payload = {
-                "travelerId": userId,
                 "startAddress": startLocation,  # Map startLocation → startAddress
                 "endAddress": endLocation,      # Map endLocation → endAddress
                 "departureDate": departureDate,
